@@ -52,7 +52,9 @@ public class SequenceMixin {
 
 	/**
 	 * For the given vargs of compounds this method counts the number of
-	 * times those compounds appear in the given sequence
+	 * times those compounds appear in the given sequence.
+	 * For counts of all compounds, use {@link #getComposition(Sequence)}
+	 * once instead of calling this method for each compound.
 	 *
 	 * @param sequence The {@link Sequence} to perform the count on
 	 * @param compounds The compounds to look for
@@ -61,12 +63,15 @@ public class SequenceMixin {
 	 */
 	public static <C extends Compound> int countCompounds(
 			Sequence<C> sequence, C... compounds) {
-		int count = 0;
-		Map<C, Integer> compositon = getComposition(sequence);
+		// A repeated argument contributes its count each time.
+		Map<C, Integer> weights = new HashMap<>();
 		for (C compound : compounds) {
-			if(compositon.containsKey(compound)) {
-				count = compositon.get(compound) + count;
-			}
+			weights.merge(compound, 1, Integer::sum);
+		}
+
+		int count = 0;
+		for (C compound : sequence) {
+			count += weights.getOrDefault(compound, 0);
 		}
 		return count;
 	}
