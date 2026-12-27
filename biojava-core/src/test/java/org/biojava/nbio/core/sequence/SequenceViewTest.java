@@ -39,6 +39,21 @@ public class SequenceViewTest {
 	}
 
 	@Test
+	public void testCountCompounds() throws CompoundNotFoundException {
+		SequenceView<NucleotideCompound> s = new DNASequence("TAAGCT").getSubSequence(2, 5);
+		CompoundSet<NucleotideCompound> cs = s.getCompoundSet();
+		NucleotideCompound a = cs.getCompoundForString("A");
+		NucleotideCompound g = cs.getCompoundForString("G");
+		NucleotideCompound t = cs.getCompoundForString("T");
+
+		assertEquals(0, s.countCompounds());
+		assertEquals(2, s.countCompounds(a));
+		assertEquals(0, s.countCompounds(t));
+		assertEquals(5, s.countCompounds(a, g, a, t));
+		assertEquals(7, s.countCompounds(a, g, a, t, a));
+	}
+
+	@Test
 	public void testLastIndexOf() throws CompoundNotFoundException {
 		SequenceView<NucleotideCompound> s = new DNASequence("ATGC").getSubSequence(1, 4);
 		CompoundSet<NucleotideCompound> cs = s.getCompoundSet();
