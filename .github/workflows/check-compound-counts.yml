@@ -1,0 +1,137 @@
+name: Compare map lookups on short strings with many absent arguments
+on:
+  push:
+    branches: ['verify/count-lookup-fasta-953a8fa']
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 953a8faffdb9db8fd09b8b57bfb92e0f52cb07b3
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Verify commits and compile
+        run: |
+          set -eu
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 953a8faffdb9db8fd09b8b57bfb92e0f52cb07b3
+          test "$(git rev-parse HEAD^)" = f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          java -version
+          lscpu | grep 'Model name'
+          mvn -B -ntp -pl biojava-core test -Dtest=SequenceViewTest dependency:build-classpath -Dmdep.outputFile=cp.txt
+      - name: Compare results and thread allocations with the original method
+        run: |
+          cat > CountCheck.java <<'JAVA'
+          import java.nio.file.*;
+          import java.util.*;
+          import java.lang.management.ManagementFactory;
+          import org.biojava.nbio.core.sequence.*;
+          import org.biojava.nbio.core.sequence.compound.*;
+          import org.biojava.nbio.core.sequence.template.*;
+          import static org.biojava.nbio.core.sequence.template.SequenceMixin.getComposition;
+          public class CountCheck {
+              static volatile long sink;
+              static final com.sun.management.ThreadMXBean mx=(com.sun.management.ThreadMXBean)ManagementFactory.getThreadMXBean();
+              static final long id=Thread.currentThread().getId();
+              static int checks;
+              // ORIGINAL_METHOD
+              static <C extends Compound> void check(Sequence<C> s,C[] query){
+                  int x=original(s,query), y=s.countCompounds(query);
+                  if(x!=y) throw new AssertionError(x+" != "+y+" for "+Arrays.toString(query));
+                  checks++;
+              }
+              static List<String> fasta(String path)throws Exception{
+                  List<String> out=new ArrayList<>();
+                  StringBuilder b=new StringBuilder();
+                  for(String l:Files.readAllLines(Path.of("biojava-core/src/test/resources/"+path))){
+                      if(l.startsWith(">")){
+                          if(b.length()>0)out.add(b.toString());
+                          b.setLength(0);
+                      }else b.append(l.strip());
+                  }
+                  if(b.length()>0)out.add(b.toString());
+                  return out;
+              }
+              static <C extends Compound> long batch(List<? extends Sequence<C>> data,C[] q,boolean old,int n){
+                  long acc=0;
+                  for(int j=0;j<n;j++)for(Sequence<C> s:data)
+                      acc+=old?original(s,q):variant(s,q);
+                  return acc;
+              }
+              static double median(double[] ns){
+                  double[] x=ns.clone();
+                  Arrays.sort(x);
+                  return (x[5]+x[6])/2;
+              }
+              static <C extends Compound> void bench(String tag,List<? extends Sequence<C>> data,C[] q){
+                  int n=Math.max(1,150000/data.stream().mapToInt(s->s.getLength()).sum());
+                  long expected=batch(data,q,true,n);
+                  double[][] ns=new double[2][12],alloc=new double[2][12];
+                  for(int r=0;r<22;r++)for(int t=0;t<2;t++){
+                      int v=(t+r)%2;
+                      long a=mx.getThreadAllocatedBytes(id),start=System.nanoTime();
+                      long result=batch(data,q,v==0,n);
+                      long end=System.nanoTime(),b=mx.getThreadAllocatedBytes(id);
+                      sink=result;
+                      if(result!=expected)throw new AssertionError();
+                      if(r>=10){
+                          ns[v][r-10]=(end-start)/(double)n;
+                          alloc[v][r-10]=(b-a)/(double)n;
+                      }
+                  }
+                  int wins=0;
+                  for(int j=0;j<12;j++)if(ns[1][j]<ns[0][j])wins++;
+                  System.out.printf(Locale.ROOT,"RESULT %s n=%d ns/batch %.0f %.0f bytes/batch %.0f %.0f speed %.2f wins %d%n",tag,n,median(ns[0]),median(ns[1]),median(alloc[0]),median(alloc[1]),median(ns[0])/median(ns[1]),wins);
+              }
+              public static void main(String[]args)throws Exception{
+                  System.out.println("ENV "+System.getProperty("java.runtime.version")+" "+SequenceMixin.class.getProtectionDomain().getCodeSource());
+                  String file="biojava-core/src/test/resources/PF00104_small.fasta";
+                  List<ProteinSequence> sequences=new ArrayList<>(org.biojava.nbio.core.sequence.io.FastaReaderHelper.readFastaProteinSequence(new java.io.File(file)).values());
+                  System.out.println("INPUT read "+sequences.size()+" "+sequences.stream().mapToInt(s->s.getLength()).sum());
+                  if(sequences.isEmpty())throw new AssertionError();
+                  String letters="ACDEFGHIKLMNPQRSTVWY";
+                  AminoAcidCompoundSet aa=AminoAcidCompoundSet.getAminoAcidCompoundSet();
+                  AminoAcidCompound[] all=letters.chars().mapToObj(c->aa.getCompoundForString(Character.toString((char)c))).toArray(AminoAcidCompound[]::new);
+                  for(int len:new int[]{3,10,30,100}){
+                      List<ProteinSequence> shortOnes=new ArrayList<>();
+                      for(ProteinSequence p:sequences)if(p.getLength()>=len)shortOnes.add(new ProteinSequence(p.getSequenceAsString().substring(0,len)));
+                      bench("len"+len+".A",shortOnes,new AminoAcidCompound[]{all[0]});
+                      bench("len"+len+".all20",shortOnes,all);
+                  }
+              }
+          }
+          JAVA
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          old=subprocess.check_output(['git','show','HEAD^:biojava-core/src/main/java/org/biojava/nbio/core/sequence/template/SequenceMixin.java'],text=True)
+          start=old.index('public static <C extends Compound> int countCompounds(')
+          method=old[start:old.index('\n\t}',start)+3].replace('int countCompounds(', 'int original(')
+          p=Path('CountCheck.java')
+          source=Path('biojava-core/src/main/java/org/biojava/nbio/core/sequence/template/SequenceMixin.java').read_text()
+          i=source.index('public static <C extends Compound> int countCompounds(')
+          method2=source[i:source.index('\n\t}',i)+3].replace('int countCompounds(', 'int variant(')
+          key='count += composition.getOrDefault(compound, 0);'
+          assert key in method2
+          for name,code in [('Default',key),('Nullable','Integer n = composition.get(compound); if (n != null) count += n;'),('Contains','if (composition.containsKey(compound)) count += composition.get(compound);')]:
+              Path(name+'.java').write_text(p.read_text().replace('public class CountCheck', 'public class '+name).replace('// ORIGINAL_METHOD',method+'\n'+method2.replace(key,code)))
+
+          print(method)
+          PY
+          cp="biojava-core/target/classes:$(cat biojava-core/cp.txt)"
+          javac -cp "$cp" Default.java Nullable.java Contains.java
+          for v in Default Nullable Contains Contains Nullable Default; do echo "CHECK $v"; java -Xms512m -Xmx512m -cp ".:$cp" "$v"; done
