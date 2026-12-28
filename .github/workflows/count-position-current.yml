@@ -1,0 +1,131 @@
+name: Separate repeated-position counts from amino acid frequencies on current code
+on:
+  push:
+    branches: ['verify/position-count-57869aa']
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 57869aa5a9d2a5f440484988dd119ea929901a09
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Verify commits and compile
+        run: |
+          set -eu
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 57869aa5a9d2a5f440484988dd119ea929901a09
+          test "$(git rev-parse HEAD^)" = f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          java -version
+          lscpu | grep 'Model name'
+          mvn -B -ntp -pl biojava-core test -Dtest=SequenceViewTest dependency:build-classpath -Dmdep.outputFile=cp.txt
+      - name: Check the per-position counting pattern and a single composition table
+        run: |
+          set -eu
+          sf=biojava-core/src/main/java/org/biojava/nbio/core/sequence/template/SequenceMixin.java
+          cp="biojava-core/target/classes:$(cat biojava-core/cp.txt)"
+          mkdir before after
+          git show "HEAD^:$sf" > before/SequenceMixin.java
+          cp "$sf" after/
+          for v in before after; do javac -proc:none -cp "$cp" -d "$v" "$v/SequenceMixin.java"; done
+          cat > PositionCount.java <<'JAVA'
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.*;
+          import org.biojava.nbio.core.sequence.*;
+          import org.biojava.nbio.core.sequence.io.FastaReaderHelper;
+          import org.biojava.nbio.core.sequence.compound.AminoAcidCompound;
+          import org.biojava.nbio.core.sequence.template.SequenceMixin;
+          public class PositionCount {
+              static volatile long consume;
+              static final List<ProteinSequence> proteins=new ArrayList<>();
+              static long[] count(int mode) {
+                  long[] out=new long[128];
+                  for(ProteinSequence seq:proteins){
+                      if(mode==3){
+                          for(AminoAcidCompound aa:new LinkedHashSet<>(seq.getAsList())){
+                              String key=aa.getShortName();
+                              if (!key.equals("*")) out[key.charAt(0)]+=seq.countCompounds(aa);
+                          }
+                      } else if(mode==2){
+                          for(var pair:SequenceMixin.getComposition(seq).entrySet()){
+                              String key=pair.getKey().getShortName();
+                              if (!key.equals("*")) out[key.charAt(0)]+=pair.getValue();
+                          }
+                      } else {
+                          Map<AminoAcidCompound,Integer> table=mode==1?SequenceMixin.getComposition(seq):null;
+                          for(AminoAcidCompound a:seq.getAsList()){
+                              String key=a.getShortName();
+                              if(!key.equals("*"))out[key.charAt(0)]+=mode==0?seq.countCompounds(a):table.get(a);
+                          }
+                      }
+                  }
+                  return out;
+              }
+              public static void main(String[] args)throws Exception{
+                  var loaded=Path.of(SequenceMixin.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+                  if(!loaded.equals(Path.of(args[0]).toRealPath()))throw new AssertionError(loaded);
+                  File file=new File("biojava-core/src/test/resources/PF00104_small.fasta");
+                  long[] byPosition=new long[128], actual=new long[128];
+                  var rows=FastaReaderHelper.readFastaProteinSequence(file).values();
+                  for(ProteinSequence seq:rows){
+                      if(seq.getLength()<120)continue;
+                      proteins.add(seq);
+                      int[] freq=new int[128];
+                      for(char c:seq.getSequenceAsString().toCharArray())if(c!='*')freq[c]++;
+                      for(int i=0;i<freq.length;i++){
+                          byPosition[i]+=(long)freq[i]*freq[i];
+                          actual[i]+=freq[i];
+                      }
+                  }
+                  if(proteins.isEmpty()||Arrays.equals(actual,byPosition))throw new AssertionError();
+                  System.out.println("INPUT "+rows.size()+" retained "+proteins.size()+" calls "+Arrays.stream(actual).sum()+" position sum "+Arrays.stream(byPosition).sum()+" A "+actual['A']+" vs "+byPosition['A']);
+                  int[][] orders={{0,1,3,2},{1,2,0,3},{2,3,1,0},{3,0,2,1}};
+                  for (int i=-4;i<8;i++)for(int m:orders[Math.floorMod(i,4)]){
+                      long t=System.nanoTime();
+                      long[] result=count(m);
+                      long dt=System.nanoTime()-t;
+                      if(!Arrays.equals(result,m>=2?actual:byPosition))throw new AssertionError(m);
+                      consume+=result['A'];
+                      if(i>=0)System.out.println("SAMPLE "+m+" "+dt);
+                  }
+              }
+          }
+          JAVA
+          javac -proc:none -cp "$cp" PositionCount.java
+          for r in 1 2; do
+            order="before after"
+            if [ "$r" = 2 ]; then order="after before"; fi
+            for v in $order; do
+              java -Xms512m -Xmx512m -cp "$v:.:$cp" PositionCount "$v" | tee "$v-$r.dat"
+            done
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          data=[]
+          signatures=set()
+          for v in ('before','after'):
+              for r in [1,2]:
+                  rows=Path(f'{v}-{r}.dat').read_text().splitlines()
+                  signatures.add(next(x for x in rows if x.startswith('INPUT ')))
+                  ts=[[int(l.split()[-1])/1e6 for l in rows if l.startswith(f'SAMPLE {i} ')] for i in range(4)]
+                  assert all(len(x)==8 for x in ts)
+                  print('RESULT',v,r,'ms per-position / same with one table per sequence / raw counts once / distinct queries',[round(median(x),4) for x in ts])
+          assert len(signatures)==1
+          print('CONTROL all 128 bins agree with independent sum-of-squares and ordinary counts respectively')
+          PY
