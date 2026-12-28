@@ -1,0 +1,164 @@
+name: Verify GC and AT counts and benchmark GC across DNA storage types
+on:
+  push:
+    branches: ['verify/dna-count-storage-953a8fa']
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 953a8faffdb9db8fd09b8b57bfb92e0f52cb07b3
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Verify commits and compile
+        run: |
+          set -eu
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 953a8faffdb9db8fd09b8b57bfb92e0f52cb07b3
+          test "$(git rev-parse HEAD^)" = f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          java -version
+          lscpu | grep 'Model name'
+          mvn -B -ntp -pl biojava-core test -Dtest=SequenceViewTest dependency:build-classpath -Dmdep.outputFile=cp.txt
+      - name: Build matching versions of SequenceMixin and a separate JMH benchmark
+        run: |
+          set -eu
+          cat > jmh-pom.xml <<'XML'
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>bench</groupId><artifactId>count-check</artifactId><version>1</version>
+            <dependencies>
+              <dependency><groupId>org.openjdk.jmh</groupId><artifactId>jmh-core</artifactId><version>1.37</version></dependency>
+              <dependency><groupId>org.openjdk.jmh</groupId><artifactId>jmh-generator-annprocess</artifactId><version>1.37</version></dependency>
+            </dependencies>
+          </project>
+          XML
+          mvn -B -ntp -f jmh-pom.xml dependency:build-classpath -Dmdep.outputFile=jmhcp.txt
+          sf=biojava-core/src/main/java/org/biojava/nbio/core/sequence/template/SequenceMixin.java
+          mkdir -p old current bench
+          git show "HEAD^:$sf" > old/SequenceMixin.java
+          cp "$sf" current/
+          cp="biojava-core/target/classes:$(cat biojava-core/cp.txt)"
+          for method in old current; do
+            javac -proc:none -cp "$cp" -d "$method" "$method/SequenceMixin.java"
+          done
+          cat > bench/Count.java <<'JAVA'
+          package bench;
+          import java.util.*;
+          import java.io.*;
+          import java.nio.file.*;
+          import org.openjdk.jmh.annotations.*;
+          import org.biojava.nbio.core.sequence.DNASequence;
+          import org.biojava.nbio.core.sequence.compound.NucleotideCompound;
+          import org.biojava.nbio.core.sequence.template.Sequence;
+          import org.biojava.nbio.core.sequence.template.SequenceMixin;
+          import org.biojava.nbio.core.sequence.storage.*;
+          @State(Scope.Thread)
+          public class Count {
+              @Param({"plain","twoBit","fourBit","joined","reverseComplement"})
+              public String workload;
+              private final List<DNASequence> sequences=new ArrayList<>();
+              private final List<Sequence<NucleotideCompound>> views=new ArrayList<>();
+              @Setup(Level.Trial)
+              public void setup() throws Exception {
+                  Path source=Path.of(SequenceMixin.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+                  if (!source.equals(Path.of(System.getenv("IMPL")).toRealPath())) throw new AssertionError(source);
+                  Path file=Path.of("biojava-genome/src/test/resources/volvox_all.fna");
+                  List<StringBuilder> parts=new ArrayList<>();
+                  for (String line:Files.readAllLines(file)) {
+                      if (line.startsWith(">")) parts.add(new StringBuilder());
+                      else parts.get(parts.size()-1).append(line.strip());
+                  }
+                  int gcTotal=0,atTotal=0;
+                  for (StringBuilder part:parts) {
+                      String text=part.toString();
+                      int gc=0,at=0;
+                      for(int i=0;i<text.length();i++){
+                          switch(Character.toUpperCase(text.charAt(i))) {
+                              case 'G': case 'C': gc++;break;
+                              case 'A': case 'T': at++;break;
+                              default: throw new AssertionError("unexpected input");
+                          }
+                      }
+                      gcTotal+=gc;
+                      atTotal+=at;
+                      DNASequence d=new DNASequence(text);
+                      switch(workload) {
+                          case "twoBit":d=new DNASequence(new TwoBitSequenceReader<NucleotideCompound>(text,d.getCompoundSet()));break;
+                          case "fourBit":d=new DNASequence(new FourBitSequenceReader<NucleotideCompound>(text,d.getCompoundSet()));break;
+                          case "joined":
+                              int cut=text.length()/2;
+                              d=new DNASequence(new JoiningSequenceReader<NucleotideCompound>(d.getSubSequence(1,cut),d.getSubSequence(cut+1,text.length())));
+                              break;
+                      }
+                      if (d.getLength()!=text.length() || d.getGCCount()!=gc || SequenceMixin.countAT(d)!=at)
+                          throw new AssertionError(workload+" "+text.length()+" "+gc+" "+d.getGCCount()+" "+at+" "+SequenceMixin.countAT(d));
+                      sequences.add(d);
+                      if (workload.equals("reverseComplement")) {
+                          var v=d.getReverseComplement();
+                          if (SequenceMixin.countGC(v)!=gc || SequenceMixin.countAT(v)!=at)throw new AssertionError(workload);
+                          views.add(v);
+                      }
+                  }
+                  if (parts.size()!=7 || gcTotal!=27510 || atTotal!=27548 || run()!=gcTotal)
+                      throw new AssertionError(workload+" "+gcTotal+" "+atTotal);
+              }
+              @Benchmark public int run() {
+                  int value=0;
+                  if (views.isEmpty()) {
+                      for (DNASequence d:sequences) value+=d.getGCCount();
+                  } else {
+                      for (var v:views) value+=SequenceMixin.countGC(v);
+                  }
+                  return value;
+              }
+          }
+          JAVA
+          javac -cp "$cp:$(cat jmhcp.txt)" -processorpath "$(cat jmhcp.txt)" -d bench bench/Count.java
+      - name: Compare GC counts, elapsed time and allocation for each representation
+        run: |
+          set -eu
+          cp="bench:biojava-core/target/classes:$(cat biojava-core/cp.txt):$(cat jmhcp.txt)"
+          for round in 1 2 3; do
+            if [ "$round" = 2 ]; then order='current old'; else order='old current'; fi
+            for method in $order; do
+              export IMPL="$method"
+              echo "FORK $round $method"
+              java -cp "$method:$cp" org.openjdk.jmh.Main 'bench.Count.run' -foe true -f 1 -t 1 -bm avgt -tu ns -wi 5 -w 200ms -i 6 -r 200ms -jvmArgs '-Xms512m -Xmx512m' -prof gc -rf json -rff "$method-$round.json" -v NORMAL
+            done
+          done
+          python3 - <<'PY'
+          import json,statistics
+          from pathlib import Path
+          data={}
+          for m in ('old','current'):
+              for r in range(1,4):
+                  rows=json.loads(Path(f'{m}-{r}.json').read_text())
+                  assert len(rows)==5
+                  for row in rows:
+                      assert row['primaryMetric']['scoreUnit']=='ns/op'
+                      assert row['secondaryMetrics']['gc.alloc.rate.norm']['scoreUnit']=='B/op'
+                      tag=row['params']['workload']
+                      data.setdefault((tag,m),[]).append((row['primaryMetric']['score'],row['secondaryMetrics']['gc.alloc.rate.norm']['score']))
+          print('MATCH 7 records, GC=27510 AT=27548, all per-record references on both versions, 3 JVMs per workload')
+          for tag in sorted(set(k[0] for k in data)):
+              samples=[data[tag,m]for m in ('old','current')]
+              assert all(len(s)==3 for s in samples)
+              ts=[statistics.median(v[0] for v in s) for s in samples]
+              mem=[round(statistics.median(v[1] for v in s)) for s in samples]
+              print('INPUT',tag,[[round(t,1) for t,_ in s]for s in samples])
+              print('RESULT',tag,'ns per batch old current',[round(x,1)for x in ts],'speedup',round(ts[0]/ts[1],3),'B',mem)
+          PY
