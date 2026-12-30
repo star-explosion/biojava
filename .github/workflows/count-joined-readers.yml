@@ -1,0 +1,127 @@
+name: Compare first and repeated counts on joined sequences
+on:
+  push:
+    branches: ['verify/count-joined-d625445']
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d62544515b90cbab5ee8dceed59ce56af8b5b00b
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Verify commits and compile
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = d62544515b90cbab5ee8dceed59ce56af8b5b00b
+          test "$(git rev-parse HEAD^)" = f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          java -version
+          lscpu | grep 'Model name'
+          mvn -B -ntp -pl biojava-core test -Dtest=SequenceViewTest dependency:build-classpath -Dmdep.outputFile=cp.txt
+      - name: Compare old and new code with the same classpath
+        run: |
+          set -euo pipefail
+          cp="biojava-core/target/classes:$(cat biojava-core/cp.txt)"
+          sf=biojava-core/src/main/java/org/biojava/nbio/core/sequence/template/SequenceMixin.java
+          mkdir old current
+          git show "HEAD^:$sf" > old/SequenceMixin.java
+          cp "$sf" current/
+          for v in old current; do javac -proc:none -cp "$cp" -d "$v" "$v/SequenceMixin.java"; done
+          cat > Joined.java <<'JAVA'
+          import java.util.*;
+          import java.nio.file.*;
+          import java.lang.management.ManagementFactory;
+          import org.biojava.nbio.core.sequence.DNASequence;
+          import org.biojava.nbio.core.sequence.compound.*;
+          import org.biojava.nbio.core.sequence.storage.JoiningSequenceReader;
+          import org.biojava.nbio.core.sequence.template.*;
+          public class Joined {
+              static final com.sun.management.ThreadMXBean mx=(com.sun.management.ThreadMXBean)ManagementFactory.getThreadMXBean();
+              static final long tid=Thread.currentThread().getId();
+              static volatile int sink;
+              public static void main(String[] args)throws Exception {
+                  var from=Path.of(SequenceMixin.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+                  if(!from.equals(Path.of(args[0]).toRealPath())||!mx.isThreadAllocatedMemoryEnabled())throw new AssertionError();
+                  List<StringBuilder> rows=new ArrayList<>();
+                  for(String s:Files.readAllLines(Path.of("biojava-genome/src/test/resources/volvox_all.fna"))){
+                      if(s.startsWith(">"))rows.add(new StringBuilder());
+                      else rows.get(rows.size()-1).append(s.strip());
+                  }
+                  if(rows.size()!=7||rows.stream().mapToInt(r->r.length()).sum()!=55058)throw new AssertionError();
+                  var set=DNACompoundSet.getDNACompoundSet();
+                  for(int width:new int[]{Integer.MAX_VALUE,100,10,1}){
+                      List<Sequence<NucleotideCompound>> pieces=new ArrayList<>();
+                      Map<String,DNASequence> segments=new HashMap<>();
+                      for(StringBuilder r:rows)for(int i=0;i<r.length();i+=width){
+                          String key=r.substring(i,Math.min(i+width,r.length()));
+                          if(!segments.containsKey(key))segments.put(key,new DNASequence(key));
+                          pieces.add(segments.get(key));
+                      }
+                      for(String keys:new String[]{"G","GCgc",""}){
+                          var query=keys.chars().mapToObj(c->set.getCompoundForString(Character.toString((char)c))).toArray(NucleotideCompound[]::new);
+                          int want=rows.stream().mapToInt(r->(int)r.chars().filter(k->keys.indexOf(k)>=0).count()).sum();
+                          if(keys.equals("GCgc")&&want!=27510)throw new AssertionError();
+                          long[][] alloc=new long[2][16], nanos=new long[2][16];
+                          for(int r=-12;r<16;r++){
+                              var joined=new JoiningSequenceReader<NucleotideCompound>(pieces);
+                              for(int j=0;j<2;j++){
+                                  long a=mx.getThreadAllocatedBytes(tid);
+                                  long t=System.nanoTime();
+                                  int got=joined.countCompounds(query);
+                                  long dt=System.nanoTime()-t;
+                                  long bytes=mx.getThreadAllocatedBytes(tid)-a;
+                                  if(got!=want)throw new AssertionError(got+" vs "+want);
+                                  sink+=got;
+                                  if(r>=0){alloc[j][r]=bytes;nanos[j][r]=dt;}
+                              }
+                          }
+                          System.out.println("CASE "+pieces.size()+" "+query.length+" "+want+" "+Arrays.deepToString(alloc)+" ns "+Arrays.deepToString(nanos));
+                      }
+                  }
+              }
+          }
+          JAVA
+          javac -proc:none -cp "$cp" Joined.java
+          for r in 1 2; do
+            order='old current'
+            if [ "$r" = 2 ]; then order='current old'; fi
+            for v in $order; do
+              java -Xms512m -Xmx512m -cp "$v:.:$cp" Joined "$v" | tee "$v-$r.dat"
+            done
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import json
+          data={}
+          for tag in ['old','current']:
+              for r in (1,2):
+                  lines=[s for s in Path(f'{tag}-{r}.dat').read_text().splitlines() if s.startswith('CASE ')]
+                  assert len(lines)==12
+                  for l in lines:
+                      _,n,q,expected,row=l.split(' ',4)
+                      mem,time=[json.loads(s) for s in row.split(' ns ')]
+                      assert all(len(a)==16 for a in mem+time)
+                      data.setdefault((int(n),int(q),int(expected)),[]).append([median(x) for x in mem+time])
+          print('ORDER old1 old2 current1 current2, columns allocation on fresh reader, second call, first ns, second ns')
+          assert len(data)==12
+          for k,v in sorted(data.items()):
+              assert len(v)==4
+              print('RESULT',k,v)
+          PY
+          git diff --exit-code HEAD -- biojava-core/src
