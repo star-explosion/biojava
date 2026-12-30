@@ -1,0 +1,395 @@
+name: Compare iteration-only compound counting with the parent and the length-based candidate
+on:
+  push:
+    branches: ['verify/compound-iteration-d625445']
+permissions:
+  contents: read
+jobs:
+  core:
+    if: github.repository == 'star-explosion/biojava'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d62544515b90cbab5ee8dceed59ce56af8b5b00b
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Verify commits and compile
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = d62544515b90cbab5ee8dceed59ce56af8b5b00b
+          test "$(git rev-parse HEAD^)" = f58a7b3c3b274ac3537338f50b6c2ab5419e2dc6
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          java -version
+          lscpu | grep 'Model name'
+          mvn -B -ntp -pl biojava-core test -Dtest=SequenceViewTest dependency:build-classpath -Dmdep.outputFile=cp.txt
+      - name: Build matching versions of SequenceMixin and a separate JMH benchmark
+        run: |
+          set -euo pipefail
+          cat > jmh-pom.xml <<'XML'
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>bench</groupId><artifactId>count-check</artifactId><version>1</version>
+            <dependencies>
+              <dependency><groupId>org.openjdk.jmh</groupId><artifactId>jmh-core</artifactId><version>1.37</version></dependency>
+              <dependency><groupId>org.openjdk.jmh</groupId><artifactId>jmh-generator-annprocess</artifactId><version>1.37</version></dependency>
+            </dependencies>
+          </project>
+          XML
+          mvn -B -ntp -f jmh-pom.xml dependency:build-classpath -Dmdep.outputFile=jmhcp.txt
+          sf=biojava-core/src/main/java/org/biojava/nbio/core/sequence/template/SequenceMixin.java
+          mkdir -p old current weights counters bench
+          git show "HEAD^:$sf" > old/SequenceMixin.java
+          cp "$sf" current/
+          python3 - <<'PY'
+          from pathlib import Path
+          from difflib import unified_diff
+          file=Path('current/SequenceMixin.java')
+          s=file.read_text()
+          method=s.index('public static <C extends Compound> int countCompounds(')
+          a=s.index('\t\tint count = 0;',method)
+          b=s.index('\t\tif (compounds.length >= sequence.getLength())',a)
+          c=s.index('\t\t// Repeated arguments',b)
+          end=s.index('\n\t}',c)
+          common=s[:a]+'\t\tif (compounds.length == 0) {\n\t\t\treturn 0;\n\t\t}\n'+s[a:b]
+          accum="""\t\t// Count each symbol without allocating a new boxed integer on every increment.
+          \t\tMap<C, int[]> counts = new HashMap<>();
+          \t\tfor (C compound : sequence) {
+          \t\t\tcounts.computeIfAbsent(compound, key -> new int[1])[0]++;
+          \t\t}
+          \t\tfor (C compound : compounds) {
+          \t\t\tint[] occurrences = counts.get(compound);
+          \t\t\tif (occurrences != null) {
+          \t\t\t\tcount += occurrences[0];
+          \t\t\t}
+          \t\t}
+          \t\treturn count;"""
+          for label,body in [('weights',s[c:end]),('counters',accum)]:
+              result=common+body+s[end:]
+              Path(label,'SequenceMixin.java').write_text(result)
+              print('\n'.join(unified_diff(s.splitlines(),result.splitlines(),fromfile='current',tofile=label)))
+          PY
+          git diff --exit-code HEAD -- biojava-core/src
+          cp="biojava-core/target/classes:$(cat biojava-core/cp.txt)"
+          for method in old current weights counters; do
+            javac -proc:none -cp "$cp" -d "$method" "$method/SequenceMixin.java"
+          done
+          cat > Verify.java <<'JAVA'
+          import java.nio.file.Path;
+          import java.util.*;
+          import org.biojava.nbio.core.sequence.*;
+          import org.biojava.nbio.core.sequence.template.*;
+          import org.biojava.nbio.core.sequence.compound.*;
+          public class Verify {
+              static int checks;
+              static <C extends Compound> void compare(Sequence<C> seq,C... query) {
+                  Map<C,Integer> ref=SequenceMixin.getComposition(seq);
+                  int count=0;
+                  for(C c:query)count+=ref.getOrDefault(c,0);
+                  int got=seq.countCompounds(query);
+                  if(count!=got)throw new AssertionError(count+" vs "+got);
+                  checks++;
+              }
+              public static void main(String[] args) throws Exception {
+                  var loaded=Path.of(SequenceMixin.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+                  if (!loaded.equals(Path.of(args[0]).toRealPath()))throw new AssertionError(loaded);
+                  var set=new AminoAcidCompoundSet();
+                  var a=set.getCompoundForString("A");
+                  var distinct=new AminoAcidCompound(set,"?","Ala","different key",null);
+                  var p=new ProteinSequence("AAAG");
+                  if(!distinct.equals(a)||distinct.hashCode()==a.hashCode()||a==p.getCompoundAt(1))throw new AssertionError();
+                  compare(p,distinct);
+                  compare(p,a);
+                  compare(p,(AminoAcidCompound)null);
+                  compare(p,a,distinct,a);
+                  System.out.println("KEY "+args[0]+" naiveEquals "+Collections.frequency(p.getAsList(),distinct)+" hashLookup "+p.countCompounds(distinct)+" equalInstance "+p.countCompounds(a));
+                  for(int i=0;i<=137;i++){
+                      var protein=new ProteinSequence("ACDEFGHIKLMNPQRSTVWY.-_X*".repeat(6).substring(0,i));
+                      var dna=new DNASequence("ACGTacgt".repeat(18).substring(0,i));
+                      for(var c:set.getAllCompounds())compare(protein,c);
+                      for(var c:dna.getCompoundSet().getAllCompounds())compare(dna,c);
+                      compare(protein,(AminoAcidCompound)null);
+                      compare(protein,distinct);
+                      compare(protein,a,a,(AminoAcidCompound)null,a);
+                      compare(protein);
+                      compare(dna);
+                      if(i>2){
+                          compare(protein.getSubSequence(2,i-1),a);
+                          compare(dna.getReverseComplement(),dna.getCompoundSet().getCompoundForString("T"));
+                      }
+                  }
+                  System.out.println("MATCH "+args[0]+" "+checks);
+              }
+          }
+          JAVA
+          javac -proc:none -cp "$cp" Verify.java
+          for method in old current weights counters; do
+            java -cp "$method:.:$cp" Verify "$method"
+          done
+          cat > bench/Count.java <<'JAVA'
+          package bench;
+          import java.util.*;
+          import java.io.*;
+          import java.nio.file.*;
+          import org.openjdk.jmh.annotations.*;
+          import org.biojava.nbio.core.sequence.*;
+          import org.biojava.nbio.core.sequence.compound.*;
+          import org.biojava.nbio.core.sequence.template.SequenceMixin;
+          import org.biojava.nbio.core.sequence.io.FastaReaderHelper;
+          @State(Scope.Thread)
+          public class Count {
+              @Param({"3x20","20x20","allx1","allx3","allx20","mixed"})
+              public String workload;
+              private ProteinSequence[] records;
+              private AminoAcidCompound[][] queries;
+              @Setup(Level.Trial)
+              public void setup() throws Exception {
+                  Path source=Path.of(SequenceMixin.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+                  if (!source.equals(Path.of(System.getenv("IMPL")).toRealPath())) throw new AssertionError(source);
+                  File input=new File("biojava-core/src/test/resources/PF00104_small.fasta");
+                  var rows=FastaReaderHelper.readFastaProteinSequence(input).values();
+                  if(rows.size()!=283)throw new AssertionError(rows.size());
+                  var aa=AminoAcidCompoundSet.getAminoAcidCompoundSet();
+                  String letters="ACDEFGHIKLMNPQRSTVWY";
+                  records=new ProteinSequence[rows.size()];
+                  queries=new AminoAcidCompound[rows.size()][];
+                  int i=0;
+                  for (ProteinSequence s:rows) {
+                      String tag=workload.equals("mixed")?new String[]{"3x20","10x20","allx1","allx3","allx20"}[i%5]:workload;
+                      String[] fields=tag.split("x");
+                      int n=fields[0].equals("all")?s.getLength():Math.min(s.getLength(),Integer.parseInt(fields[0]));
+                      ProteinSequence seq=n==s.getLength()?s:new ProteinSequence(s.getSequenceAsString().substring(0,n));
+                      int q=Integer.parseInt(fields[1]);
+                      queries[i]=new AminoAcidCompound[q];
+                      int ref=0;
+                      var composition=SequenceMixin.getComposition(seq);
+                      for (int k=0;k<q;k++){
+                          queries[i][k]=aa.getCompoundForString(letters.substring(k,k+1));
+                          ref+=composition.getOrDefault(queries[i][k],0);
+                      }
+                      records[i]=seq;
+                      if (seq.countCompounds(queries[i])!=ref)throw new AssertionError(tag+" "+i);
+                      i++;
+                  }
+              }
+              @Benchmark public int run(){
+                  int n=0;
+                  for(int i=0;i<records.length;i++)n+=records[i].countCompounds(queries[i]);
+                  return n;
+              }
+          }
+          JAVA
+          cat > bench/GC.java <<'JAVA'
+          package bench;
+          import java.util.*;
+          import java.io.*;
+          import java.nio.file.*;
+          import org.openjdk.jmh.annotations.*;
+          import org.biojava.nbio.core.sequence.DNASequence;
+          import org.biojava.nbio.core.sequence.compound.NucleotideCompound;
+          import org.biojava.nbio.core.sequence.template.Sequence;
+          import org.biojava.nbio.core.sequence.template.SequenceMixin;
+          import org.biojava.nbio.core.sequence.storage.*;
+          @State(Scope.Thread)
+          public class GC {
+              @Param({"plain","reverseComplement"})
+              public String workload;
+              private final List<DNASequence> sequences=new ArrayList<>();
+              private final List<Sequence<NucleotideCompound>> views=new ArrayList<>();
+              @Setup(Level.Trial)
+              public void setup() throws Exception {
+                  Path source=Path.of(SequenceMixin.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+                  if (!source.equals(Path.of(System.getenv("IMPL")).toRealPath())) throw new AssertionError(source);
+                  Path file=Path.of("biojava-genome/src/test/resources/volvox_all.fna");
+                  List<StringBuilder> parts=new ArrayList<>();
+                  for (String line:Files.readAllLines(file)) {
+                      if (line.startsWith(">")) parts.add(new StringBuilder());
+                      else parts.get(parts.size()-1).append(line.strip());
+                  }
+                  int gcTotal=0,atTotal=0;
+                  for (StringBuilder part:parts) {
+                      String text=part.toString();
+                      int gc=0,at=0;
+                      for(int i=0;i<text.length();i++){
+                          switch(Character.toUpperCase(text.charAt(i))) {
+                              case 'G': case 'C': gc++;break;
+                              case 'A': case 'T': at++;break;
+                              default: throw new AssertionError("unexpected input");
+                          }
+                      }
+                      gcTotal+=gc;
+                      atTotal+=at;
+                      DNASequence d=new DNASequence(text);
+                      switch(workload) {
+                          case "twoBit":d=new DNASequence(new TwoBitSequenceReader<NucleotideCompound>(text,d.getCompoundSet()));break;
+                          case "fourBit":d=new DNASequence(new FourBitSequenceReader<NucleotideCompound>(text,d.getCompoundSet()));break;
+                          case "joined":
+                              int cut=text.length()/2;
+                              d=new DNASequence(new JoiningSequenceReader<NucleotideCompound>(d.getSubSequence(1,cut),d.getSubSequence(cut+1,text.length())));
+                              break;
+                      }
+                      if (d.getLength()!=text.length() || d.getGCCount()!=gc || SequenceMixin.countAT(d)!=at)
+                          throw new AssertionError(workload+" "+text.length()+" "+gc+" "+d.getGCCount()+" "+at+" "+SequenceMixin.countAT(d));
+                      sequences.add(d);
+                      if (workload.equals("reverseComplement")) {
+                          var v=d.getReverseComplement();
+                          if (SequenceMixin.countGC(v)!=gc || SequenceMixin.countAT(v)!=at)throw new AssertionError(workload);
+                          views.add(v);
+                      }
+                  }
+                  if (parts.size()!=7 || gcTotal!=27510 || atTotal!=27548 || run()!=gcTotal)
+                      throw new AssertionError(workload+" "+gcTotal+" "+atTotal);
+              }
+              @Benchmark public int run() {
+                  int value=0;
+                  if (views.isEmpty()) {
+                      for (DNASequence d:sequences) value+=d.getGCCount();
+                  } else {
+                      for (var v:views) value+=SequenceMixin.countGC(v);
+                  }
+                  return value;
+              }
+          }
+          JAVA
+          javac -cp "$cp:$(cat jmhcp.txt)" -processorpath "$(cat jmhcp.txt)" -d bench bench/Count.java bench/GC.java
+      - name: Compare fresh JVMs with counterbalanced order
+        run: |
+          set -euo pipefail
+          cp="bench:biojava-core/target/classes:$(cat biojava-core/cp.txt):$(cat jmhcp.txt)"
+          for round in 1 2 3 4; do
+            case $round in
+              1) order='old current counters weights';;
+              2) order='current weights old counters';;
+              3) order='weights counters current old';;
+              4) order='counters old weights current';;
+            esac
+            for method in $order; do
+              export IMPL="$method"
+              echo "FORK $round $method"
+              java -cp "$method:$cp" org.openjdk.jmh.Main 'bench.(Count|GC).run' -foe true -f 1 -t 1 -bm avgt -tu ns -wi 5 -w 200ms -i 6 -r 200ms -jvmArgs '-Xms512m -Xmx512m' -prof gc -rf json -rff "$method-$round.json" -v SILENT
+            done
+          done
+          python3 - <<'PY'
+          import json,statistics
+          from pathlib import Path
+          methods=['old','current','weights','counters']
+          data={}
+          for m in methods:
+              for r in range(1,5):
+                  inp=json.loads(Path(f'{m}-{r}.json').read_text())
+                  assert len(inp)==8
+                  for row in inp:
+                      assert row['primaryMetric']['scoreUnit']=='ns/op'
+                      assert row['secondaryMetrics']['gc.alloc.rate.norm']['scoreUnit']=='B/op'
+                      tag=row['params']['workload']
+                      data.setdefault((tag,m),[]).append((row['primaryMetric']['score'],row['secondaryMetrics']['gc.alloc.rate.norm']['score']))
+          print('ORDER',methods)
+          for tag in sorted(set(k[0] for k in data)):
+              samples=[data[tag,m]for m in methods]
+              assert all(len(s)==4 for s in samples)
+              ts=[statistics.median(v[0] for v in s) for s in samples]
+              mem=[round(statistics.median(v[1] for v in s)) for s in samples]
+              print('BYTES',tag,[[round(b,1)for _,b in s]for s in samples])
+              print('SAMPLES',tag,[[round(t,1) for t,_ in s]for s in samples])
+              print('RESULT',tag,'ns per batch',[round(x,1)for x in ts],'speedups',[round(ts[0]/x,3) for x in ts[1:]],'B',mem)
+          PY
+          git diff --exit-code HEAD -- biojava-core/src
+
+      - name: Check lazy joins and record the first and second call separately
+        run: |
+          set -euo pipefail
+          cp="biojava-core/target/classes:$(cat biojava-core/cp.txt)"
+          cat > Joined.java <<'JAVA'
+          import java.util.*;
+          import java.nio.file.*;
+          import java.lang.management.ManagementFactory;
+          import org.biojava.nbio.core.sequence.DNASequence;
+          import org.biojava.nbio.core.sequence.compound.*;
+          import org.biojava.nbio.core.sequence.storage.JoiningSequenceReader;
+          import org.biojava.nbio.core.sequence.template.*;
+          public class Joined {
+              static final com.sun.management.ThreadMXBean mx=(com.sun.management.ThreadMXBean)ManagementFactory.getThreadMXBean();
+              static final long tid=Thread.currentThread().getId();
+              static volatile int sink;
+              public static void main(String[] args)throws Exception {
+                  var from=Path.of(SequenceMixin.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+                  if(!from.equals(Path.of(args[0]).toRealPath())||!mx.isThreadAllocatedMemoryEnabled())throw new AssertionError();
+                  List<StringBuilder> rows=new ArrayList<>();
+                  for(String s:Files.readAllLines(Path.of("biojava-genome/src/test/resources/volvox_all.fna"))){
+                      if(s.startsWith(">"))rows.add(new StringBuilder());
+                      else rows.get(rows.size()-1).append(s.strip());
+                  }
+                  if(rows.size()!=7||rows.stream().mapToInt(r->r.length()).sum()!=55058)throw new AssertionError();
+                  var set=DNACompoundSet.getDNACompoundSet();
+                  for(int width:new int[]{Integer.MAX_VALUE,100,10,1}){
+                      List<Sequence<NucleotideCompound>> pieces=new ArrayList<>();
+                      Map<String,DNASequence> segments=new HashMap<>();
+                      for(StringBuilder r:rows)for(int i=0;i<r.length();i+=width){
+                          String key=r.substring(i,Math.min(i+width,r.length()));
+                          if(!segments.containsKey(key))segments.put(key,new DNASequence(key));
+                          pieces.add(segments.get(key));
+                      }
+                      for(String keys:new String[]{"G","GCgc",""}){
+                          var query=keys.chars().mapToObj(c->set.getCompoundForString(Character.toString((char)c))).toArray(NucleotideCompound[]::new);
+                          int want=rows.stream().mapToInt(r->(int)r.chars().filter(k->keys.indexOf(k)>=0).count()).sum();
+                          if(keys.equals("GCgc")&&want!=27510)throw new AssertionError();
+                          long[][] alloc=new long[2][16], nanos=new long[2][16];
+                          for(int r=-12;r<16;r++){
+                              var joined=new JoiningSequenceReader<NucleotideCompound>(pieces);
+                              for(int j=0;j<2;j++){
+                                  long a=mx.getThreadAllocatedBytes(tid);
+                                  long t=System.nanoTime();
+                                  int got=joined.countCompounds(query);
+                                  long dt=System.nanoTime()-t;
+                                  long bytes=mx.getThreadAllocatedBytes(tid)-a;
+                                  if(got!=want)throw new AssertionError(got+" vs "+want);
+                                  sink+=got;
+                                  if(r>=0){alloc[j][r]=bytes;nanos[j][r]=dt;}
+                              }
+                          }
+                          System.out.println("CASE "+pieces.size()+" "+query.length+" "+want+" "+Arrays.deepToString(alloc)+" ns "+Arrays.deepToString(nanos));
+                      }
+                  }
+              }
+          }
+          JAVA
+          javac -proc:none -cp "$cp" Joined.java
+          for r in 1 2; do
+            order='old current weights counters'
+            if [ "$r" = 2 ]; then order='counters weights current old'; fi
+            for v in $order; do
+              java -Xms512m -Xmx512m -cp "$v:.:$cp" Joined "$v" | tee "$v-$r.dat"
+            done
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import json
+          data={}
+          for tag in ['old','current','weights','counters']:
+              for r in (1,2):
+                  lines=[s for s in Path(f'{tag}-{r}.dat').read_text().splitlines() if s.startswith('CASE ')]
+                  assert len(lines)==12
+                  for l in lines:
+                      _,n,q,expected,row=l.split(' ',4)
+                      mem,time=[json.loads(s) for s in row.split(' ns ')]
+                      assert all(len(a)==16 for a in mem+time)
+                      data.setdefault((int(n),int(q),int(expected)),[]).append([median(x) for x in mem+time])
+          print('ORDER old1 old2 current1 current2 weights1 weights2 counters1 counters2, columns allocation on fresh reader, second call, first ns, second ns')
+          assert len(data)==12
+          for k,v in sorted(data.items()):
+              assert len(v)==8
+              print('JOINED',k,v)
+          PY
+          git diff --exit-code HEAD -- biojava-core/src
